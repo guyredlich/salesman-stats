@@ -811,7 +811,17 @@ function isNoAnswer(s) { return s !== 'ANSWER' && s !== ''; }
 // ════════════════════════════════════════════
 function getAllRows() {
   const out = [];
-  agents.forEach(ag => ag.files.forEach(f => f.rows.forEach(r => out.push({...r, agent: ag.name}))));
+  const globalSeenIds = new Set(); // מעקב גלובלי אחרי מזהי שיחות שנצפו
+  agents.forEach(ag => {
+    ag.files.forEach(f => {
+      f.rows.forEach(r => {
+        // אם לשיחה יש Call ID והוא כבר נספר מקובץ אחר - דלג עליה
+        if (r.callId && globalSeenIds.has(r.callId)) return;
+        if (r.callId) globalSeenIds.add(r.callId);
+        out.push({...r, agent: ag.name});
+      });
+    });
+  });
   return out;
 }
 function updateDateRange() {
