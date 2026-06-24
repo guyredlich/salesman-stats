@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>מרכז בקרה — נציגים</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+
+<!--
+  ═══════════════════════════════════════════════════════════
+  ARCHITECTURE: Two-collection, two-listener real-time sync
+  ─────────────────────────────────────────────────────────
+  Firestore collections:
+    agents/          { name, color, selected }        ← metadata only
+    uploaded_files/  { agentName, fileName, rows[] }  ← all call data
+      Doc ID = "AgentName___FileName.csv"
+
+  Two live onSnapshot listeners:
+    1. agents         → syncs agent chips (color, selected state)
+    2. uploaded_files → syncs call data; rebuilds agents[].files in memory
+
+  Benefits vs old subcollection-per-call approach:
+    • 2 reads per sync cycle instead of (N agents × M calls) reads
+    • saveFile  = 1 setDoc  (entire rows array as JSON field)
+    • deleteFile = 1 deleteDoc (no batch loop needed)
+    • Any device's upload is seen live by all other devices
+  ═══════════════════════════════════════════════════════════
+-->
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import {
+  getFirestore, collection, doc,
+  setDoc, deleteDoc, onSnapshot
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+
+const firebaseConfig = {
+  apiKey:            "AIzaSyB5G-VnhnKD9Bb-fP4uxpgaU2Gs4_ZbW9Q",
+  authDomain:        "salesman-stats.firebaseapp.com",
+  projectId:         "salesman-stats",
+  storageBucket:     "salesman-stats.firebasestorage.app",
+  messagingSenderId: "36033596982",
+  appId:             "1:36033596982:web:661e7240f02a3ba1991297"
+};
+
+const app = initializeApp(firebaseConfig);
+const db  = getFirestore(app);
+
+// ── Doc ID helpers ─────────────────────────────────────
+// Encodes "AgentName" + "file.csv" → "AgentName___file.csv"
+// The triple-underscore separator is unlikely to appear in either segment.
+const SEPARATOR = '___';
+const fileDocId  = (agentName, fileName) => `${agentName}${SEPARATOR}${fileName}`;
+const parseDocId = (id) => {
+  const idx = id.indexOf(SEPARATOR);
+  return idx === -1
+    ? { agentName: id, fileName: '' }
+    : { agentName: id.slice(0, idx), fileName: id.slice(idx + SEPARATOR.length) };
+};
+
+// ── DB helpers exposed to global (non-module) JS ───────
+window._db = {
+
+  // Upsert agent metadata (name, color, selected)
+  async saveAgent(ag) {
+    await setDoc(doc(db, 'agents', ag.name), {
+      name: ag.name, color: ag.color, selected: !!ag.selected,
+      updatedAt: Date.now()
+    }, { merge: true });
+  },
+
+  // Delete agent metadata doc.
+  // Uploaded files for this agent are removed separately via deleteFile().
+  async deleteAgent(name) {
+    await deleteDoc(doc(db, 'agents', name));
+  },
+
+  // Save an entire file as ONE document — O(1) write regardless of row count.
+  // rows[] is stored as a plain JSON array field.
+  // setDoc with merge:false → full overwrite (idempotent re-upload of same file).
+  async saveCalls(agentName, fileName, rows) {
+    const id = fileDocId(agentName, fileName);
+    await setDoc(doc(db, 'uploaded_files', id), {
+      agentName,
+      fileName,
+      rows,           // entire parsed rows array
+      savedAt: Date.now()
+    });
+    return { saved: rows.length };
+  },
+
+  // Delete a file → one deleteDoc, no batch loops needed.
+  async deleteFile(agentName, fileName) {
+    const id = fileDocId(agentName, fileName);
+    await deleteDoc(doc(db, 'uploaded_files', id));
+    return 1; // deleted 1 doc
+  }
+};
+
+// ══════════════════════════════════════════════════════════
+// TWO LIVE LISTENERS
+// Both fire on load and on every subsequent remote change.
+// They write into module-scope state maps and call the
+// global mergeAndRefresh() which rebuilds agents[] and
+// re-renders the UI.
+// ══════════════════════════════════════════════════════════
+
+// Module-level caches (kept in sync by the two listeners)
+let agentMeta = {};          // { [name]: { name, color, selected } }
+let fileCache  = {};         // { [docId]: { agentName, fileName, rows[] } }
+let listenersReady = 0;      // increments to 2 when both listeners have fired once
+
+function mergeAndRefresh() {
+  // Only rebuild after BOTH listeners have fired at least once,
+  // so we don't briefly render agents with no files.
+  if(listenersReady < 2) return;
+
+  // 1. Build agents[] from agentMeta, preserving order by name
+  const agentNames = Object.keys(agentMeta).sort();
+
+  // 2. Attach files from fileCache to each agent
+  const newAgents = agentNames.map((name, i) => {
+    const meta = agentMeta[name];
+    if(!meta.color) meta.color = COLORS[i % COLORS.length];
+
+    // Collect all file docs that belong to this agent
+    const files = Object.values(fileCache)
+      .filter(f => f.agentName === name)
+      .map(f => ({ name: f.fileName, rows: f.rows }));
+
+    return { ...meta, files };
+  });
+
+  // 3. Also add any agents that appear only in fileCache (auto-created)
+  const namesInCache = [...new Set(Object.values(fileCache).map(f => f.agentName))];
+  namesInCache.forEach(name => {
+    if(!agentMeta[name]) {
+      // Agent exists in files but not in agents collection yet — show it
+      const i = newAgents.length;
+      const files = Object.values(fileCache)
+        .filter(f => f.agentName === name)
+        .map(f => ({ name: f.fileName, rows: f.rows }));
+      newAgents.push({ name, color: COLORS[i % COLORS.length], selected: true, files });
+    }
+  });
+
+  agents = newAgents;
+
+  renderAgents();
+  updateDateRange();
+  if(agents.some(a => a.files.length)) {
+    analyze();
+  } else {
+    document.getElementById('idle').style.display    = 'flex';
+    document.getElementById('results').style.display = 'none';
+  }
+  showLoader(false);
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  const statusEl = document.getElementById('dbStatus');
+  statusEl.textContent = '● מחבר...';
+  statusEl.className   = 'sb-status offline';
+  showLoader(true, 'טוען נתונים מהענן...');
+
+  // ── Listener 1: agents collection ─────────────────────
+  onSnapshot(
+    collection(db, 'agents'),
+    (snap) => {
+      agentMeta = {};
+      snap.docs.forEach(d => { agentMeta[d.id] = d.data(); });
+      if(listenersReady < 1) listenersReady++;
+      statusEl.textContent = '● מחובר ל-Firebase';
+      statusEl.className   = 'sb-status online';
+      mergeAndRefresh();
+    },
+    (err) => {
+      console.error('agents listener error', err);
+      statusEl.textContent = '● שגיאת חיבור';
+      statusEl.className   = 'sb-status offline';
+      toast('⚠️ שגיאת חיבור Firebase: ' + err.message, 5000);
+      showLoader(false);
+    }
+  );
+
+  // ── Listener 2: uploaded_files collection ─────────────
+  onSnapshot(
+    collection(db, 'uploaded_files'),
+    (snap) => {
+      fileCache = {};
+      snap.docs.forEach(d => { fileCache[d.id] = d.data(); });
+      if(listenersReady < 2) listenersReady++;
+      mergeAndRefresh();
+    },
+    (err) => {
+      console.error('uploaded_files listener error', err);
+      toast('⚠️ שגיאה בטעינת קבצים: ' + err.message, 5000);
+      showLoader(false);
+    }
+  );
+});
+</script>
+
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0f1117;--surface:#1a1d27;--surface2:#222636;--surface3:#2a2f42;
+  --border:#2e3347;--border2:#3d4460;
+  --text:#e8eaf0;--text2:#8b90a7;--text3:#555d7a;
+  --accent:#4f7cff;--accent2:#3b63e0;--accent-glow:rgba(79,124,255,.18);
+  --green:#22c55e;--green-bg:rgba(34,197,94,.12);
+  --red:#ef4444;--red-bg:rgba(239,68,68,.12);
+  --amber:#f59e0b;--amber-bg:rgba(245,158,11,.12);
+  --r:10px;--rs:6px;--shadow:0 2px 12px rgba(0,0,0,.4);
+}
+html,body{height:100%;overflow:hidden}
+body{font-family:-apple-system,'Segoe UI',Arial,sans-serif;background:var(--bg);color:var(--text);font-size:13px;line-height:1.5}
+.shell{display:flex;height:100vh;overflow:hidden}
+
+/* ── Sidebar ── */
+.sidebar{width:290px;min-width:290px;background:var(--surface);border-left:1px solid var(--border);display:flex;flex-direction:column;overflow-y:auto;overflow-x:hidden}
+.sidebar::-webkit-scrollbar{width:4px}
+.sidebar::-webkit-scrollbar-thumb{background:var(--border2);border-radius:2px}
+.sb-top{padding:18px 18px 14px;background:linear-gradient(135deg,rgba(79,124,255,.15),rgba(168,85,247,.08));border-bottom:1px solid var(--border)}
+.sb-top h1{font-size:14px;font-weight:700;color:var(--text)}
+.sb-top p{font-size:10px;color:var(--text3);margin-top:2px}
+.sb-status{font-size:10px;padding:3px 8px;border-radius:20px;margin-top:6px;display:inline-flex;align-items:center;gap:4px}
+.sb-status.online{background:var(--green-bg);color:var(--green)}
+.sb-status.offline{background:var(--red-bg);color:var(--red)}
+.sb-sec{padding:13px 16px;border-bottom:1px solid var(--border)}
+.sb-sec:last-child{border-bottom:none}
+.lbl{font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--text3);margin-bottom:9px}
+
+/* ── Agent input ── */
+.ag-row{display:flex;gap:6px;margin-bottom:8px}
+.ag-row input{flex:1;height:32px;padding:0 10px;border:1px solid var(--border2);border-radius:var(--rs);background:var(--surface2);color:var(--text);font-size:12px;outline:none;direction:rtl;transition:border-color .15s,box-shadow .15s}
+.ag-row input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
+.btn-add{width:32px;height:32px;flex-shrink:0;border:1px solid var(--border2);border-radius:var(--rs);background:var(--surface2);color:var(--text2);font-size:18px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .15s}
+.btn-add:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
+
+/* ── Agent chips ── */
+.agents-wrap{display:flex;flex-direction:column;gap:3px}
+.ag-chip{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:var(--rs);border:1px solid var(--border);background:var(--surface2);transition:all .15s;user-select:none}
+.ag-chip:hover{border-color:var(--border2)}
+.ag-chip.active{border-color:var(--accent);background:var(--accent-glow)}
+.ag-chip.drop-target{border-color:var(--green)!important;background:var(--green-bg)!important;transform:scale(1.01)}
+.ag-chip-l{display:flex;align-items:center;gap:8px;flex:1;min-width:0;cursor:pointer}
+.ag-check{width:16px;height:16px;border-radius:4px;flex-shrink:0;border:1.5px solid var(--border2);background:var(--surface3);display:flex;align-items:center;justify-content:center;font-size:9px;color:transparent;transition:all .15s}
+.ag-chip.active .ag-check{background:var(--accent);border-color:var(--accent);color:#fff}
+.ag-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.ag-info{min-width:0}
+.ag-name-text{font-size:12px;font-weight:600;color:var(--text)}
+.ag-meta{font-size:10px;color:var(--text3);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ag-actions{display:flex;gap:2px;flex-shrink:0}
+.ag-btn{width:24px;height:24px;border:none;border-radius:4px;background:transparent;color:var(--text3);font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .12s}
+.ag-btn:hover{background:var(--surface3);color:var(--text)}
+.ag-btn.del:hover{color:var(--red)}
+.no-agents{font-size:11px;color:var(--text3);text-align:center;padding:10px 0;line-height:1.6}
+.ag-files{padding:4px 10px 8px;display:none;flex-direction:column;gap:3px}
+.ag-files.open{display:flex}
+.af-row{display:flex;align-items:center;gap:6px;padding:5px 8px;background:var(--surface3);border-radius:var(--rs);border:1px solid var(--border);font-size:11px;color:var(--text2)}
+.af-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.af-cnt{color:var(--accent);font-weight:600;white-space:nowrap;font-size:10px}
+.af-del{background:none;border:none;cursor:pointer;color:var(--text3);font-size:12px;padding:0;line-height:1;flex-shrink:0}
+.af-del:hover{color:var(--red)}
+
+/* ── Global dropzone ── */
+.global-dz{margin-top:10px;border:1.5px dashed var(--border2);border-radius:var(--r);padding:14px 10px;text-align:center;cursor:pointer;transition:all .2s}
+.global-dz:hover,.global-dz.drag{border-color:var(--accent);background:var(--accent-glow)}
+.global-dz .dz-ico{font-size:22px;margin-bottom:5px}
+.global-dz p{font-size:11px;color:var(--text2);line-height:1.5}
+.global-dz small{font-size:10px;color:var(--text3);margin-top:3px;display:block}
+
+/* ── Period shortcuts ── */
+.period-btns{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:8px}
+.period-btn{height:34px;border:1px solid var(--border2);border-radius:var(--rs);background:var(--surface2);color:var(--text2);font-size:11px;font-weight:600;cursor:pointer;transition:all .15s;padding:0 4px}
+.period-btn:hover{border-color:var(--accent);color:var(--text)}
+.period-btn.on{background:var(--accent-glow);border-color:var(--accent);color:var(--accent)}
+.period-preview{font-size:10px;color:var(--text3);text-align:center;padding:3px 0 6px;line-height:1.5}
+
+/* ── Filter ── */
+.filter-toggle{display:flex;gap:4px;margin-bottom:10px;background:var(--surface2);border-radius:var(--rs);padding:3px}
+.ftog{flex:1;height:28px;border:none;border-radius:4px;background:transparent;color:var(--text3);font-size:11px;font-weight:600;cursor:pointer;transition:all .15s}
+.ftog.on{background:var(--surface3);color:var(--text);box-shadow:0 1px 4px rgba(0,0,0,.3)}
+.date-grid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:8px}
+.cg label{font-size:10px;color:var(--text3);display:block;margin-bottom:3px}
+.cg input,.cg select{width:100%;height:32px;padding:0 8px;border:1px solid var(--border2);border-radius:var(--rs);background:var(--surface2);color:var(--text);font-size:12px;outline:none;transition:border-color .15s}
+.cg input:focus,.cg select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-glow)}
+.cg select option{background:var(--surface2)}
+.vm-sel{margin-bottom:10px}
+.btn-analyze{width:100%;height:38px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:none;border-radius:var(--rs);font-size:13px;font-weight:700;cursor:pointer;box-shadow:0 4px 14px var(--accent-glow);transition:opacity .15s}
+.btn-analyze:hover{opacity:.9}
+
+/* ── Main ── */
+.main{flex:1;overflow-y:auto;padding:24px 26px;display:flex;flex-direction:column;gap:18px}
+.main::-webkit-scrollbar{width:5px}
+.main::-webkit-scrollbar-thumb{background:var(--border2);border-radius:2px}
+.idle{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:60px 20px}
+.idle-ico{font-size:50px;opacity:.18;filter:grayscale(1)}
+.idle h2{font-size:16px;font-weight:600;color:var(--text2)}
+.idle p{font-size:12px;color:var(--text3);max-width:300px;line-height:1.7}
+.r-title{font-size:17px;font-weight:700;color:var(--text);letter-spacing:-.3px}
+.r-sub{font-size:11px;color:var(--text3);margin-top:3px}
+
+/* ── KPI ── */
+.kpi-row{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}
+.kpi{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px 15px;position:relative;overflow:hidden;transition:border-color .2s}
+.kpi:hover{border-color:var(--border2)}
+.kpi::before{content:'';position:absolute;top:0;left:0;right:0;height:2px;background:var(--kpi-color,var(--accent));border-radius:var(--r) var(--r) 0 0}
+.kpi-ico{font-size:18px;margin-bottom:6px;opacity:.8}
+.kpi-lbl{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text3);margin-bottom:5px}
+.kpi-val{font-size:22px;font-weight:700;color:var(--text);letter-spacing:-.5px;line-height:1}
+.kpi-sub{font-size:10px;color:var(--text2);margin-top:4px}
+
+/* ── Leaderboard ── */
+.lb-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);overflow:hidden}
+.lb-head{padding:14px 16px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.lb-title{font-size:13px;font-weight:700;color:var(--text)}
+.lb-body{overflow-x:auto}
+table.lb-tbl{width:100%;border-collapse:collapse;font-size:12px}
+table.lb-tbl thead th{padding:8px 12px;text-align:right;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--text3);background:var(--surface2);border-bottom:1px solid var(--border);white-space:nowrap}
+table.lb-tbl tbody td{padding:10px 12px;border-bottom:1px solid var(--border);white-space:nowrap;vertical-align:middle}
+table.lb-tbl tbody tr:last-child td{border-bottom:none}
+table.lb-tbl tbody tr:hover td{background:var(--surface2)}
+.rank{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;font-size:10px;font-weight:700;background:var(--surface3);color:var(--text2)}
+.rank.gold{background:rgba(245,158,11,.2);color:var(--amber)}
+.rank.silver{background:rgba(148,163,184,.15);color:#94a3b8}
+.rank.bronze{background:rgba(180,83,9,.15);color:#b45309}
+.ag-cell{display:flex;align-items:center;gap:7px}
+.prog-wrap{width:80px;background:var(--surface3);border-radius:20px;height:5px;overflow:hidden}
+.prog-bar{height:100%;border-radius:20px;transition:width .4s}
+
+/* ── Charts ── */
+.charts-grid{display:grid;grid-template-columns:2fr 1fr;gap:14px}
+.chart-card,.intra-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px}
+.cc-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;flex-wrap:wrap;gap:6px}
+.cc-title{font-size:12px;font-weight:700;color:var(--text)}
+.legend{display:flex;flex-wrap:wrap;gap:8px}
+.leg-item{display:flex;align-items:center;gap:4px;font-size:10px;color:var(--text2)}
+.leg-dot{width:8px;height:8px;border-radius:2px;flex-shrink:0}
+.chart-h{position:relative;height:200px}
+.breakdown-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+
+/* ── Detail table ── */
+.tbl-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);overflow:hidden}
+.tabs{display:flex;border-bottom:1px solid var(--border);background:var(--surface2)}
+.tab{padding:10px 15px;font-size:11px;font-weight:600;background:none;border:none;border-bottom:2px solid transparent;color:var(--text3);cursor:pointer;margin-bottom:-1px;white-space:nowrap;transition:color .15s}
+.tab.on{color:var(--accent);border-bottom-color:var(--accent)}
+.tab:hover:not(.on){color:var(--text)}
+.tbl-wrap{overflow-x:auto;max-height:340px;overflow-y:auto}
+.tbl-wrap::-webkit-scrollbar{width:4px;height:4px}
+.tbl-wrap::-webkit-scrollbar-thumb{background:var(--border2);border-radius:2px}
+table.dt{width:100%;border-collapse:collapse;font-size:11px}
+table.dt thead th{position:sticky;top:0;z-index:1;padding:8px 11px;text-align:right;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--text3);background:var(--surface2);border-bottom:1px solid var(--border);white-space:nowrap}
+table.dt tbody td{padding:8px 11px;border-bottom:1px solid var(--border);white-space:nowrap}
+table.dt tbody tr:last-child td{border-bottom:none}
+table.dt tbody tr:hover td{background:var(--surface2)}
+
+/* ── Badge ── */
+.badge{display:inline-block;padding:2px 7px;border-radius:20px;font-size:10px;font-weight:700;white-space:nowrap}
+.b-green{background:var(--green-bg);color:var(--green)}
+.b-amber{background:var(--amber-bg);color:var(--amber)}
+.b-red{background:var(--red-bg);color:var(--red)}
+
+/* ── Loader ── */
+.loader{position:fixed;inset:0;background:rgba(15,17,23,.85);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:9998;gap:14px}
+.loader-spin{width:36px;height:36px;border:3px solid var(--border2);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite}
+.loader p{font-size:13px;color:var(--text2)}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ── Toast ── */
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%) translateY(10px);background:var(--surface3);border:1px solid var(--border2);color:var(--text);padding:10px 18px;border-radius:var(--r);font-size:12px;font-weight:500;z-index:9999;opacity:0;transition:all .25s;pointer-events:none;box-shadow:var(--shadow)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div class="shell">
+
+<!-- ═══ SIDEBAR ═══ -->
+<aside class="sidebar">
+  <div class="sb-top">
+    <h1>📊 מרכז בקרה — נציגים</h1>
+    <p>ניתוח חיוגים | Spikko · Real-time Sync</p>
+    <div class="sb-status offline" id="dbStatus">● מחבר...</div>
+  </div>
+
+  <div class="sb-sec">
+    <div class="lbl">👤 נציגים</div>
+    <div class="ag-row">
+      <input type="text" id="agInput" placeholder="שם נציג חדש..."/>
+      <button class="btn-add" onclick="addAgent()" title="הוסף">+</button>
+    </div>
+    <div class="agents-wrap" id="agentsList">
+      <div class="no-agents">מתחבר לענן...</div>
+    </div>
+
+    <!-- Global dropzone -->
+    <div class="global-dz" id="globalDz" onclick="document.getElementById('csvGlobal').click()">
+      <div class="dz-ico">📂</div>
+      <p>גרור CSV לכאן<br/>הנציג יזוהה מהקובץ אוטומטית</p>
+      <small>ניתן גם לגרור ישירות על נציג ספציפי</small>
+    </div>
+    <input type="file" id="csvGlobal" accept=".csv,.txt" multiple style="display:none" onchange="handleGlobalUpload(this)"/>
+    <input type="file" id="csvAgent"  accept=".csv,.txt" multiple style="display:none" onchange="handleAgentUpload(this)"/>
+  </div>
+
+  <div class="sb-sec">
+    <div class="lbl">🗓 סינון ותצוגה</div>
+    <div class="filter-toggle">
+      <button class="ftog on" id="ftog-dates"  onclick="setFilterMode('dates')">לפי תאריכים</button>
+      <button class="ftog"    id="ftog-period" onclick="setFilterMode('period')">לפי תקופה</button>
+    </div>
+    <div id="panel-dates">
+      <div class="date-grid">
+        <div class="cg"><label>מתאריך</label><input type="date" id="dFrom"/></div>
+        <div class="cg"><label>עד תאריך</label><input type="date" id="dTo"/></div>
+      </div>
+      <div class="cg vm-sel"><label>קיבוץ תצוגה</label>
+        <select id="viewModeDate">
+          <option value="daily">יומי</option>
+          <option value="weekly">שבועי</option>
+          <option value="monthly">חודשי</option>
+        </select>
+      </div>
+    </div>
+    <div id="panel-period" style="display:none">
+      <div class="period-btns">
+        <button class="period-btn on" id="pbtn-daily"   onclick="setPeriod('daily',this)">📅 היום</button>
+        <button class="period-btn"   id="pbtn-weekly"  onclick="setPeriod('weekly',this)">🗓 השבוע</button>
+        <button class="period-btn"   id="pbtn-monthly" onclick="setPeriod('monthly',this)">📆 החודש</button>
+      </div>
+      <div class="period-preview" id="periodPreview"></div>
+    </div>
+    <button class="btn-analyze" onclick="analyze()">🔍 נתח נתונים</button>
+  </div>
+</aside>
+
+<!-- ═══ MAIN ═══ -->
+<main class="main">
+  <div class="idle" id="idle">
+    <div class="idle-ico">📈</div>
+    <h2>מוכן לניתוח</h2>
+    <p>הוסף נציג ידנית, או גרור קובץ CSV לאזור הגרירה —<br/>הנציג יזוהה אוטומטית.<br/>כל שינוי מסתנכרן בזמן אמת לכל המשתמשים.</p>
+  </div>
+  <div id="results" style="display:none">
+    <div><div class="r-title" id="rTitle"></div><div class="r-sub" id="rSub"></div></div>
+    <div class="kpi-row" id="kpiRow"></div>
+    <div class="lb-card">
+      <div class="lb-head"><span class="lb-title">🏆 לוח תוצאות נציגים</span><span style="font-size:10px;color:var(--text3)">מיון לפי חיוגים</span></div>
+      <div class="lb-body"><table class="lb-tbl"><thead id="lbHead"></thead><tbody id="lbBody"></tbody></table></div>
+    </div>
+    <div class="charts-grid">
+      <div class="chart-card">
+        <div class="cc-head"><span class="cc-title" id="chartTitle">מגמת חיוגים</span><div class="legend" id="legend"></div></div>
+        <div class="chart-h"><canvas id="trendChart"></canvas></div>
+      </div>
+      <div class="chart-card">
+        <div class="cc-head"><span class="cc-title">חלוקת שיחות לפי נציג</span></div>
+        <div class="chart-h"><canvas id="donutChart"></canvas></div>
+      </div>
+    </div>
+    <div class="breakdown-grid">
+      <div class="intra-card">
+        <div class="cc-head"><span class="cc-title">פעילות לפי שעות ביום</span></div>
+        <div class="chart-h"><canvas id="hourChart"></canvas></div>
+      </div>
+      <div class="intra-card">
+        <div class="cc-head"><span class="cc-title">פעילות לפי ימי שבוע</span></div>
+        <div class="chart-h"><canvas id="dowChart"></canvas></div>
+      </div>
+    </div>
+    <div class="tbl-card">
+      <div class="tabs">
+        <button class="tab on" onclick="setTab('calls',this)">📞 כמות חיוגים</button>
+        <button class="tab" onclick="setTab('duration',this)">⏱ זמן שיחה</button>
+        <button class="tab" onclick="setTab('noanswer',this)">🔕 אין מענה</button>
+        <button class="tab" onclick="setTab('answer_rate',this)">✅ אחוז מענה</button>
+      </div>
+      <div class="tbl-wrap"><table class="dt"><thead id="tHead"></thead><tbody id="tBody"></tbody></table></div>
+    </div>
+  </div>
+</main>
+</div>
+
+<div class="loader" id="loader" style="display:none">
+  <div class="loader-spin"></div>
+  <p id="loaderMsg">טוען...</p>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+// ════════════════════════════════════════════
+// STATE  (read/written by module + non-module)
+// ════════════════════════════════════════════
+let agents = [];
+let chartTrend=null, chartDonut=null, chartHour=null, chartDow=null;
+let activeTab='calls', lastData=null, pendingAgentName=null, filterMode='dates';
+
+const COLORS  = ['#4f7cff','#f43f5e','#22c55e','#f59e0b','#a855f7','#06b6d4','#fb923c','#84cc16'];
+const DOW_HE  = ['א׳','ב׳','ג׳','ד׳','ה׳','ו׳','ש׳'];
+
+// ════════════════════════════════════════════
+// UI HELPERS
+// ════════════════════════════════════════════
+function showLoader(on, msg='טוען...') {
+  document.getElementById('loader').style.display = on ? 'flex' : 'none';
+  document.getElementById('loaderMsg').textContent = msg;
+}
+function toast(msg, dur=3000) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove('show'), dur);
+}
+function setFilterMode(mode) {
+  filterMode = mode;
+  document.getElementById('panel-dates').style.display  = mode==='dates'  ? '' : 'none';
+  document.getElementById('panel-period').style.display = mode==='period' ? '' : 'none';
+  document.getElementById('ftog-dates').classList.toggle('on',  mode==='dates');
+  document.getElementById('ftog-period').classList.toggle('on', mode==='period');
+  if(mode==='period') updatePeriodPreview();
+}
+
+// Currently selected period shortcut: 'daily' | 'weekly' | 'monthly'
+let activePeriod = 'daily';
+
+function setPeriod(p, btn) {
+  activePeriod = p;
+  document.querySelectorAll('.period-btn').forEach(b => b.classList.remove('on'));
+  btn.classList.add('on');
+  updatePeriodPreview();
+}
+
+// Returns { from, to } strings (YYYY-MM-DD) for the current period
+function getPeriodRange(p) {
+  const now   = new Date();
+  const pad   = n => String(n).padStart(2,'0');
+  const fmt   = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+
+  if(p === 'daily') {
+    const today = fmt(now);
+    return { from: today, to: today };
+  }
+  if(p === 'weekly') {
+    // Week starts Sunday (Israeli standard)
+    const day  = now.getDay(); // 0=Sun
+    const sun  = new Date(now); sun.setDate(now.getDate() - day);
+    const sat  = new Date(sun); sat.setDate(sun.getDate() + 6);
+    return { from: fmt(sun), to: fmt(sat) };
+  }
+  // monthly
+  const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
+  const lastDay  = new Date(now.getFullYear(), now.getMonth()+1, 0);
+  return { from: fmt(firstDay), to: fmt(lastDay) };
+}
+
+function updatePeriodPreview() {
+  const { from, to } = getPeriodRange(activePeriod);
+  const fmtHe = s => {
+    const [y,m,d] = s.split('-');
+    return `${d}/${m}/${y}`;
+  };
+  const label = activePeriod==='daily' ? fmtHe(from)
+              : activePeriod==='weekly' ? `${fmtHe(from)} — ${fmtHe(to)}`
+              : `${fmtHe(from)} — ${fmtHe(to)}`;
+  document.getElementById('periodPreview').textContent = label;
+}
+function esc(s) { return s.replace(/'/g,"\\'").replace(/"/g,'&quot;'); }
+
+// ════════════════════════════════════════════
+// AGENTS
+// ════════════════════════════════════════════
+document.getElementById('agInput').addEventListener('keydown', e => { if(e.key==='Enter') addAgent(); });
+
+async function addAgent(name) {
+  const inp = document.getElementById('agInput');
+  const n   = (name || inp.value).trim();
+  if(!n) return;
+  if(agents.find(a => a.name===n)) { toast('נציג זה כבר קיים'); return; }
+  inp.value = '';
+  const ag = { name: n, color: COLORS[agents.length % COLORS.length], selected: true };
+  try {
+    await window._db.saveAgent(ag);
+    // onSnapshot on 'agents' will fire and call mergeAndRefresh() → renderAgents()
+    toast(`✅ הנציג "${n}" נוסף`);
+  } catch(e) { toast('⚠️ שגיאה: ' + e.message); }
+}
+
+async function removeAgent(name) {
+  if(!confirm(`למחוק את "${name}" וכל קבצי ה-CSV שלו?`)) return;
+  showLoader(true, `מוחק "${name}"...`);
+  try {
+    // Delete all file docs for this agent from uploaded_files
+    const fileDocs = agents.find(a => a.name===name)?.files || [];
+    await Promise.all(fileDocs.map(f => window._db.deleteFile(name, f.name)));
+    // Delete the agent metadata doc
+    await window._db.deleteAgent(name);
+    toast(`🗑 ${name} נמחק`);
+  } catch(e) { toast('⚠️ שגיאה: ' + e.message); }
+  showLoader(false);
+}
+
+async function toggleAgent(name) {
+  const ag = agents.find(a => a.name===name);
+  if(!ag) return;
+  ag.selected = !ag.selected;
+  renderAgents(); // optimistic
+  try { await window._db.saveAgent(ag); }
+  catch(e) { ag.selected = !ag.selected; renderAgents(); toast('⚠️ ' + e.message); }
+}
+
+async function removeAgentFile(agentName, fileName) {
+  if(!confirm(`למחוק את "${fileName}"?`)) return;
+  showLoader(true, `מוחק "${fileName}"...`);
+  try {
+    await window._db.deleteFile(agentName, fileName);
+    // onSnapshot on 'uploaded_files' fires → mergeAndRefresh()
+    toast(`🗑 "${fileName}" נמחק`);
+  } catch(e) { toast('⚠️ שגיאה: ' + e.message); }
+  showLoader(false);
+}
+
+function toggleAgentFiles(name) {
+  document.getElementById('af-' + CSS.escape(name))?.classList.toggle('open');
+}
+
+function renderAgents() {
+  const el = document.getElementById('agentsList');
+  if(!agents.length) {
+    el.innerHTML = '<div class="no-agents">הוסף נציג למעלה,<br/>או גרור CSV לאזור הגרירה</div>';
+    return;
+  }
+  el.innerHTML = agents.map(ag => {
+    const totalRows = ag.files.reduce((s,f) => s+f.rows.length, 0);
+    const filesHtml = ag.files.map(f => `
+      <div class="af-row">
+        <span>📄</span>
+        <span class="af-name" title="${f.name}">${f.name}</span>
+        <span class="af-cnt">${f.rows.length.toLocaleString()}</span>
+        <button class="af-del" onclick="event.stopPropagation();removeAgentFile('${esc(ag.name)}','${esc(f.name)}')" title="מחק">×</button>
+      </div>`).join('');
+    return `
+      <div class="ag-chip ${ag.selected?'active':''}" id="chip-${CSS.escape(ag.name)}"
+           ondragover="chipDragOver(event,'${esc(ag.name)}')"
+           ondragleave="chipDragLeave(event,'${esc(ag.name)}')"
+           ondrop="chipDrop(event,'${esc(ag.name)}')">
+        <div class="ag-chip-l" onclick="toggleAgent('${esc(ag.name)}')">
+          <div class="ag-check">✓</div>
+          <div class="ag-dot" style="background:${ag.color}"></div>
+          <div class="ag-info">
+            <div class="ag-name-text">${ag.name}</div>
+            <div class="ag-meta">${totalRows ? totalRows.toLocaleString()+' שיחות · '+ag.files.length+' קבצים' : 'גרור CSV לכאן או לחץ +'}</div>
+          </div>
+        </div>
+        <div class="ag-actions">
+          ${ag.files.length ? `<button class="ag-btn" onclick="toggleAgentFiles('${esc(ag.name)}')" title="קבצים">📁</button>` : ''}
+          <button class="ag-btn" onclick="triggerUpload('${esc(ag.name)}')" title="הוסף CSV">+</button>
+          <button class="ag-btn del" onclick="removeAgent('${esc(ag.name)}')" title="מחק">×</button>
+        </div>
+      </div>
+      <div class="ag-files" id="af-${CSS.escape(ag.name)}">${filesHtml}</div>`;
+  }).join('');
+}
+
+function triggerUpload(name) {
+  pendingAgentName = name;
+  document.getElementById('csvAgent').value = '';
+  document.getElementById('csvAgent').click();
+}
+
+// ════════════════════════════════════════════
+// DRAG & DROP
+// ════════════════════════════════════════════
+function chipDragOver(e,n)  { e.preventDefault(); e.stopPropagation(); document.getElementById('chip-'+CSS.escape(n))?.classList.add('drop-target'); }
+function chipDragLeave(e,n) { document.getElementById('chip-'+CSS.escape(n))?.classList.remove('drop-target'); }
+function chipDrop(e,n)      { e.preventDefault(); e.stopPropagation(); document.getElementById('chip-'+CSS.escape(n))?.classList.remove('drop-target'); if(e.dataTransfer.files.length) processFilesForAgent(n, e.dataTransfer.files); }
+
+const gdz = document.getElementById('globalDz');
+gdz.addEventListener('dragover',  e => { e.preventDefault(); gdz.classList.add('drag'); });
+gdz.addEventListener('dragleave', ()=> gdz.classList.remove('drag'));
+gdz.addEventListener('drop', e => { e.preventDefault(); gdz.classList.remove('drag'); if(e.dataTransfer.files.length) handleGlobalFiles(e.dataTransfer.files); });
+document.body.addEventListener('dragover', e => e.preventDefault());
+document.body.addEventListener('drop',     e => e.preventDefault());
+
+function handleGlobalUpload(inp) { if(inp.files.length) handleGlobalFiles(inp.files); }
+function handleAgentUpload(inp)  {
+  if(inp.files.length && pendingAgentName) processFilesForAgent(pendingAgentName, inp.files);
+  pendingAgentName = null;
+}
+
+// Global upload: reads agent name from CSV, auto-creates agent if needed
+async function handleGlobalFiles(fileList) {
+  for(const file of fileList) {
+    const text = await file.text();
+    const rows = parseCSVText(text);
+    if(!rows.length) { toast('לא נמצאו שורות ב-' + file.name); continue; }
+
+    // Group by agent name parsed from CSV
+    const byAgent = {};
+    rows.forEach(r => { if(!byAgent[r.agent]) byAgent[r.agent]=[]; byAgent[r.agent].push(r); });
+
+    for(const [agName, agRows] of Object.entries(byAgent)) {
+      // Auto-create agent in Firestore if not present
+      if(!agents.find(a => a.name===agName)) {
+        const ag = { name: agName, color: COLORS[agents.length % COLORS.length], selected: true };
+        try { await window._db.saveAgent(ag); } catch(e) { toast('⚠️ שגיאה ביצירת נציג: '+e.message); continue; }
+      }
+      // Check duplicate
+      const existing = agents.find(a => a.name===agName);
+      if(existing?.files.find(f => f.name===file.name)) { toast(`"${file.name}" כבר קיים עבור ${agName}`); continue; }
+      agRows.forEach(r => r.agent = agName);
+      await _uploadRows(agName, file.name, agRows);
+    }
+  }
+}
+
+// Direct-to-agent upload (drag-on-chip or + button)
+async function processFilesForAgent(agentName, fileList) {
+  const ag = agents.find(a => a.name===agentName);
+  if(!ag) { toast('נציג לא נמצא'); return; }
+  for(const file of fileList) {
+    if(ag.files.find(f => f.name===file.name)) { toast(`"${file.name}" כבר קיים עבור ${agentName}`); continue; }
+    const text = await file.text();
+    const rows = parseCSVText(text);
+    rows.forEach(r => r.agent = agentName); // override parsed agent name with chip name
+    if(!rows.length) { toast('לא נמצאו שורות ב-' + file.name); continue; }
+    await _uploadRows(agentName, file.name, rows);
+  }
+}
+
+// Core upload: writes one doc to uploaded_files → triggers onSnapshot on all clients
+async function _uploadRows(agentName, fileName, rows) {
+  showLoader(true, `שומר "${fileName}" (${rows.length.toLocaleString()} שיחות)...`);
+  try {
+    const { saved } = await window._db.saveCalls(agentName, fileName, rows);
+    // onSnapshot on 'uploaded_files' fires automatically → mergeAndRefresh() → analyze()
+    toast(`✅ "${fileName}" — ${saved.toLocaleString()} שיחות נשמרו`);
+  } catch(e) {
+    toast('⚠️ שגיאה בשמירה: ' + e.message, 5000);
+  }
+  showLoader(false);
+}
+
+// ════════════════════════════════════════════
+// CSV PARSING
+// ════════════════════════════════════════════
+function parseCSVText(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  if(lines.length < 2) return [];
+  const headers = parseLine(lines[0]).map(h => h.replace(/^"|"$/g,'').trim().toLowerCase());
+  const idx = {
+    callId:  findCol(headers, ['callid','call_id','uniqueid','id']),
+    agent:   findCol(headers, ['userfullname','שם נציג','נציג','agent','name','שם']),
+    date:    findCol(headers, ['startcall','תאריך','date','call_date','datetime','start_call']),
+    seconds: findCol(headers, ['billedseconds','זמן שיחה','duration','seconds','talk_time','billedsec']),
+    status:  findCol(headers, ['status','סטטוס','call_status','תוצאה']),
+  };
+  if(idx.agent===-1 || idx.date===-1) return [];
+  const out=[], seen=new Set();
+  for(let i=1; i<lines.length; i++) {
+    const vals = parseLine(lines[i]);
+    if(vals.length < 2) continue;
+    const g    = j => j>=0&&j<vals.length ? vals[j].replace(/^"|"$/g,'').trim() : '';
+    const rawDate   = g(idx.date);
+    const dateStr   = parseDate(rawDate);
+    if(!dateStr) continue;
+    const agentName = g(idx.agent);
+    if(!agentName) continue;
+    const callId    = idx.callId>=0 ? g(idx.callId) : '';
+    if(callId && seen.has(callId)) continue; // deduplicate within file
+    if(callId) seen.add(callId);
+    out.push({
+      callId:  callId || '',
+      agent:   agentName,
+      date:    dateStr,
+      hour:    parseHour(rawDate),
+      seconds: idx.seconds>=0 ? (parseInt(g(idx.seconds))||0) : 0,
+      status:  (g(idx.status)||'').toUpperCase()
+    });
+  }
+  return out;
+}
+function findCol(h,keys) { for(const k of keys){const i=h.indexOf(k);if(i>=0)return i;} return -1; }
+function parseLine(line) {
+  const res=[]; let cur='', inQ=false;
+  for(let i=0; i<line.length; i++) {
+    const c=line[i];
+    if(c==='"') { if(inQ&&line[i+1]==='"'){cur+='"';i++;}else inQ=!inQ; }
+    else if(c===','&&!inQ) { res.push(cur); cur=''; }
+    else cur+=c;
+  }
+  res.push(cur); return res;
+}
+function parseDate(s) {
+  if(!s) return null;
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = s.match(/^(\d{1,2})[\/\.\-](\d{1,2})[\/\.\-](\d{2,4})/);
+  if(dmy) { let[,a,b,c]=dmy; c=parseInt(c); if(c<100)c+=2000; return `${c}-${String(b).padStart(2,'0')}-${String(a).padStart(2,'0')}`; }
+  return null;
+}
+// Supports ISO (T) and Israeli space-separated formats
+function parseHour(s) {
+  if(!s) return -1;
+  const iso   = s.match(/T(\d{2}):/);   if(iso)   return parseInt(iso[1]);
+  const space = s.match(/\s(\d{2}):/);  if(space) return parseInt(space[1]);
+  return -1;
+}
+function isNoAnswer(s) { return s !== 'ANSWER' && s !== ''; }
+
+// ════════════════════════════════════════════
+// DATA HELPERS
+// ════════════════════════════════════════════
+function getAllRows() {
+  const out = [];
+  agents.forEach(ag => ag.files.forEach(f => f.rows.forEach(r => out.push({...r, agent: ag.name}))));
+  return out;
+}
+function updateDateRange() {
+  const all = getAllRows(); if(!all.length) return;
+  const dates = all.map(r=>r.date).sort();
+  if(!document.getElementById('dFrom').value) document.getElementById('dFrom').value = dates[0];
+  if(!document.getElementById('dTo').value)   document.getElementById('dTo').value   = dates[dates.length-1];
+}
+function periodKey(d,mode) {
+  const dt=new Date(d+'T00:00:00');
+  if(mode==='daily')   return d;
+  if(mode==='monthly') return d.slice(0,7);
+  const dow=dt.getDay(), diff=dow===0?-6:1-dow, m=new Date(dt); m.setDate(dt.getDate()+diff);
+  return m.toISOString().slice(0,10);
+}
+function fmtPeriod(k,mode) {
+  if(mode==='daily')   { const d=new Date(k+'T00:00:00'); return d.toLocaleDateString('he-IL',{day:'2-digit',month:'2-digit'}); }
+  if(mode==='monthly') { const[y,m]=k.split('-'); return ['ינו','פבר','מרץ','אפר','מאי','יונ','יול','אוג','ספט','אוק','נוב','דצמ'][parseInt(m)-1]+' '+y; }
+  const s=new Date(k+'T00:00:00'),e=new Date(s); e.setDate(s.getDate()+6);
+  return s.toLocaleDateString('he-IL',{day:'2-digit',month:'2-digit'})+'–'+e.toLocaleDateString('he-IL',{day:'2-digit',month:'2-digit'});
+}
+function fmtSec(s) {
+  if(!s||s<=0) return '—';
+  if(s<60)    return s+'ש׳';
+  if(s<3600)  return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')+'ד׳';
+  return Math.floor(s/3600)+':'+String(Math.floor((s%3600)/60)).padStart(2,'0')+'ש׳';
+}
+
+// ════════════════════════════════════════════
+// ANALYZE
+// ════════════════════════════════════════════
+function analyze() {
+  const allRows = getAllRows();
+  if(!allRows.length) return;
+
+  let from='', to='', mode='daily', periodLabel='';
+
+  if(filterMode==='dates') {
+    from  = document.getElementById('dFrom').value;
+    to    = document.getElementById('dTo').value;
+    mode  = document.getElementById('viewModeDate').value;
+    periodLabel = `${from||'תחילת הנתונים'} עד ${to||'סוף הנתונים'}`;
+  } else {
+    // period mode: from/to = exact boundaries of today / this week / this month
+    const range  = getPeriodRange(activePeriod);
+    from  = range.from;
+    to    = range.to;
+    mode  = activePeriod;   // daily/weekly/monthly = grouping granularity
+    const labels = { daily:'היום', weekly:'השבוע', monthly:'החודש' };
+    periodLabel  = labels[activePeriod];
+  }
+
+  const selectedAgents = agents.filter(a => a.selected && a.files.length);
+  if(!selectedAgents.length) return;
+
+  const filtered = allRows.filter(r => {
+    if(from && r.date < from) return false;
+    if(to   && r.date > to)   return false;
+    return selectedAgents.find(a => a.name===r.agent);
+  });
+  if(!filtered.length) return;
+
+  const periods = [...new Set(filtered.map(r=>periodKey(r.date,mode)))].sort();
+  const stats   = {};
+  selectedAgents.forEach(ag => {
+    stats[ag.name] = { calls:0,seconds:0,noAnswer:0,answered:0,color:ag.color,byP:{},byHour:new Array(24).fill(0),byDow:new Array(7).fill(0) };
+    periods.forEach(p => { stats[ag.name].byP[p]={calls:0,seconds:0,noAnswer:0}; });
+  });
+  filtered.forEach(r => {
+    const s=stats[r.agent]; if(!s) return;
+    const p=periodKey(r.date,mode); s.calls++; s.seconds+=r.seconds;
+    const na=isNoAnswer(r.status); if(na) s.noAnswer++; else s.answered++;
+    if(s.byP[p]){s.byP[p].calls++;s.byP[p].seconds+=r.seconds;if(na)s.byP[p].noAnswer++;}
+    if(r.hour>=0) s.byHour[r.hour]++;
+    s.byDow[new Date(r.date+'T00:00:00').getDay()]++;
+  });
+
+  lastData = {selectedAgents, periods, stats, mode, filtered, from, to};
+  drawKPI(filtered, selectedAgents, stats);
+  drawLeaderboard(selectedAgents, stats);
+  drawTrend(selectedAgents, periods, stats, mode);
+  drawDonut(selectedAgents, stats);
+  drawHour(selectedAgents, stats);
+  drawDow(selectedAgents, stats);
+  drawTable(selectedAgents, periods, stats, mode);
+
+  const ml={daily:'יומי',weekly:'שבועי',monthly:'חודשי'};
+  document.getElementById('rTitle').textContent = 'סטטיסטיקות נציגים — תצוגה '+ml[mode];
+  document.getElementById('rSub').textContent   = `${periodLabel} · ${selectedAgents.length} נציגים · ${filtered.length.toLocaleString()} שיחות`;
+  document.getElementById('idle').style.display    = 'none';
+  document.getElementById('results').style.display = 'block';
+}
+
+// Button-triggered analyze (shows toast on empty)
+function analyzeManual() {
+  const allRows = getAllRows();
+  if(!allRows.length) { toast('יש להעלות קבצי CSV תחילה'); return; }
+  const sel = agents.filter(a => a.selected && a.files.length);
+  if(!sel.length) { toast('יש לסמן לפחות נציג אחד עם נתונים'); return; }
+  analyze();
+}
+
+// ════════════════════════════════════════════
+// DRAW FUNCTIONS
+// ════════════════════════════════════════════
+function drawKPI(filtered, ags, stats) {
+  const total=filtered.length, totalSec=filtered.reduce((s,r)=>s+r.seconds,0),
+        totalNA=filtered.filter(r=>isNoAnswer(r.status)).length, totalAns=total-totalNA,
+        avgSec=total?Math.round(totalSec/total):0, ansRate=total?Math.round(totalAns/total*100):0;
+  const best=ags.reduce((b,ag)=>(!b||stats[ag.name].calls>stats[b.name].calls)?ag:b,null);
+  document.getElementById('kpiRow').innerHTML=`
+    <div class="kpi" style="--kpi-color:#4f7cff"><div class="kpi-ico">📞</div><div class="kpi-lbl">סה"כ חיוגים</div><div class="kpi-val">${total.toLocaleString()}</div><div class="kpi-sub">${ags.length} נציגים</div></div>
+    <div class="kpi" style="--kpi-color:#22c55e"><div class="kpi-ico">✅</div><div class="kpi-lbl">אחוז מענה</div><div class="kpi-val">${ansRate}%</div><div class="kpi-sub">${totalAns.toLocaleString()} נענו</div></div>
+    <div class="kpi" style="--kpi-color:#f59e0b"><div class="kpi-ico">⏱</div><div class="kpi-lbl">זמן שיחה כולל</div><div class="kpi-val">${fmtSec(totalSec)}</div><div class="kpi-sub">ממוצע ${fmtSec(avgSec)}</div></div>
+    <div class="kpi" style="--kpi-color:#f43f5e"><div class="kpi-ico">🔕</div><div class="kpi-lbl">אין מענה</div><div class="kpi-val">${totalNA.toLocaleString()}</div><div class="kpi-sub">${100-ansRate}%</div></div>
+    <div class="kpi" style="--kpi-color:#a855f7"><div class="kpi-ico">🥇</div><div class="kpi-lbl">מוביל</div><div class="kpi-val" style="font-size:15px;margin-top:3px">${best?best.name:'—'}</div><div class="kpi-sub">${best?stats[best.name].calls.toLocaleString()+' חיוגים':''}</div></div>`;
+}
+
+function drawLeaderboard(ags, stats) {
+  const maxC=Math.max(...ags.map(a=>stats[a.name].calls));
+  document.getElementById('lbHead').innerHTML=`<tr><th>#</th><th>נציג</th><th>חיוגים</th><th>פס</th><th>זמן כולל</th><th>ממוצע/שיחה</th><th>אין מענה</th><th>% מענה</th><th>שיחה ארוכה</th></tr>`;
+  document.getElementById('lbBody').innerHTML=[...ags].sort((a,b)=>stats[b.name].calls-stats[a.name].calls).map((ag,i)=>{
+    const s=stats[ag.name], avg=s.calls?Math.round(s.seconds/s.calls):0,
+          na=s.calls?Math.round(s.noAnswer/s.calls*100):0, ans=100-na,
+          cl=ans>=70?'b-green':ans>=40?'b-amber':'b-red',
+          pct=maxC?Math.round(s.calls/maxC*100):0, rc=i===0?'gold':i===1?'silver':i===2?'bronze':'';
+    const maxD=ag.files.flatMap(f=>f.rows).reduce((m,r)=>Math.max(m,r.seconds),0);
+    return`<tr><td><span class="rank ${rc}">${i+1}</span></td><td><div class="ag-cell"><div class="ag-dot" style="background:${ag.color}"></div><strong>${ag.name}</strong></div></td><td><strong>${s.calls.toLocaleString()}</strong></td><td><div class="prog-wrap"><div class="prog-bar" style="width:${pct}%;background:${ag.color}"></div></div></td><td>${fmtSec(s.seconds)}</td><td>${fmtSec(avg)}</td><td>${s.noAnswer.toLocaleString()}</td><td><span class="badge ${cl}">${ans}%</span></td><td>${fmtSec(maxD)}</td></tr>`;
+  }).join('');
+}
+
+function getVal(n,p,tab,st) {
+  const bp=st[n].byP[p]; if(!bp) return 0;
+  if(tab==='calls')       return bp.calls||0;
+  if(tab==='duration')    return Math.round((bp.seconds||0)/60);
+  if(tab==='noanswer')    return bp.noAnswer||0;
+  if(tab==='answer_rate') return bp.calls?Math.round((bp.calls-bp.noAnswer)/bp.calls*100):0;
+  return 0;
+}
+
+function drawTrend(ags, periods, stats, mode) {
+  const labels=periods.map(p=>fmtPeriod(p,mode));
+  const ds=ags.map(ag=>({label:ag.name,data:periods.map(p=>getVal(ag.name,p,activeTab,stats)),borderColor:ag.color,backgroundColor:ag.color+'22',borderWidth:2,fill:false,tension:.35,pointRadius:periods.length>30?1.5:3.5,pointHoverRadius:6}));
+  const titles={calls:'מגמת חיוגים',duration:'מגמת זמן שיחה (דקות)',noanswer:'מגמת אין מענה',answer_rate:'מגמת % מענה'};
+  document.getElementById('chartTitle').textContent=titles[activeTab];
+  document.getElementById('legend').innerHTML=ags.map(ag=>`<div class="leg-item"><div class="leg-dot" style="background:${ag.color}"></div>${ag.name}</div>`).join('');
+  if(chartTrend) chartTrend.destroy();
+  chartTrend=new Chart(document.getElementById('trendChart'),{type:'line',data:{labels,datasets:ds},options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:{display:false}},scales:{x:{ticks:{autoSkip:true,maxRotation:45,font:{size:10},color:'#555d7a'},grid:{color:'rgba(255,255,255,.04)'},border:{color:'#2e3347'}},y:{beginAtZero:true,ticks:{font:{size:10},color:'#555d7a'},grid:{color:'rgba(255,255,255,.04)'},border:{color:'#2e3347'}}}}});
+}
+
+function drawDonut(ags, stats) {
+  if(chartDonut) chartDonut.destroy();
+  chartDonut=new Chart(document.getElementById('donutChart'),{type:'doughnut',data:{labels:ags.map(a=>a.name),datasets:[{data:ags.map(a=>stats[a.name].calls),backgroundColor:ags.map(a=>a.color),borderWidth:2,borderColor:'#1a1d27'}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{color:'#8b90a7',font:{size:10},boxWidth:10,padding:8}}}}});
+}
+
+function drawHour(ags, stats) {
+  const labels=Array.from({length:24},(_,i)=>i+':00');
+  const ds=ags.map(ag=>({label:ag.name,data:stats[ag.name].byHour,backgroundColor:ag.color+'99',borderColor:ag.color,borderWidth:1}));
+  if(chartHour) chartHour.destroy();
+  chartHour=new Chart(document.getElementById('hourChart'),{type:'bar',data:{labels,datasets:ds},options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:{display:ags.length>1,position:'top',labels:{color:'#8b90a7',font:{size:9},boxWidth:8,padding:6}}},scales:{x:{ticks:{font:{size:9},color:'#555d7a'},grid:{color:'rgba(255,255,255,.03)'},border:{color:'#2e3347'}},y:{beginAtZero:true,ticks:{font:{size:9},color:'#555d7a'},grid:{color:'rgba(255,255,255,.04)'},border:{color:'#2e3347'}}}}});
+}
+
+function drawDow(ags, stats) {
+  const ds=ags.map(ag=>({label:ag.name,data:stats[ag.name].byDow,backgroundColor:ag.color+'99',borderColor:ag.color,borderWidth:1}));
+  if(chartDow) chartDow.destroy();
+  chartDow=new Chart(document.getElementById('dowChart'),{type:'bar',data:{labels:DOW_HE,datasets:ds},options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:{display:ags.length>1,position:'top',labels:{color:'#8b90a7',font:{size:9},boxWidth:8,padding:6}}},scales:{x:{ticks:{font:{size:10},color:'#555d7a'},grid:{color:'rgba(255,255,255,.03)'},border:{color:'#2e3347'}},y:{beginAtZero:true,ticks:{font:{size:9},color:'#555d7a'},grid:{color:'rgba(255,255,255,.04)'},border:{color:'#2e3347'}}}}});
+}
+
+function drawTable(ags, periods, stats, mode) {
+  const ph=periods.map(p=>`<th>${fmtPeriod(p,mode)}</th>`).join('');
+  if(activeTab==='calls'){
+    document.getElementById('tHead').innerHTML=`<tr><th>נציג</th>${ph}<th>סה"כ</th></tr>`;
+    document.getElementById('tBody').innerHTML=ags.map(ag=>{const cells=periods.map(p=>`<td>${stats[ag.name].byP[p]?.calls||0}</td>`).join('');return`<tr><td><div class="ag-cell"><div class="ag-dot" style="background:${ag.color}"></div>${ag.name}</div></td>${cells}<td><strong>${stats[ag.name].calls}</strong></td></tr>`;}).join('');
+  }else if(activeTab==='duration'){
+    document.getElementById('tHead').innerHTML=`<tr><th>נציג</th>${ph}<th>ממוצע/שיחה</th></tr>`;
+    document.getElementById('tBody').innerHTML=ags.map(ag=>{const cells=periods.map(p=>`<td>${fmtSec(stats[ag.name].byP[p]?.seconds||0)}</td>`).join('');const avg=stats[ag.name].calls?Math.round(stats[ag.name].seconds/stats[ag.name].calls):0;return`<tr><td><div class="ag-cell"><div class="ag-dot" style="background:${ag.color}"></div>${ag.name}</div></td>${cells}<td><strong>${fmtSec(avg)}</strong></td></tr>`;}).join('');
+  }else if(activeTab==='noanswer'){
+    document.getElementById('tHead').innerHTML=`<tr><th>נציג</th>${ph}<th>% כולל</th></tr>`;
+    document.getElementById('tBody').innerHTML=ags.map(ag=>{const cells=periods.map(p=>{const na=stats[ag.name].byP[p]?.noAnswer||0,c=stats[ag.name].byP[p]?.calls||0,pct=c?Math.round(na/c*100):0,cl=pct>60?'b-red':pct>30?'b-amber':'b-green';return`<td>${c?`<span class="badge ${cl}">${na} (${pct}%)</span>`:'—'}</td>`;}).join('');const tp=stats[ag.name].calls?Math.round(stats[ag.name].noAnswer/stats[ag.name].calls*100):0;return`<tr><td><div class="ag-cell"><div class="ag-dot" style="background:${ag.color}"></div>${ag.name}</div></td>${cells}<td><span class="badge ${tp>60?'b-red':tp>30?'b-amber':'b-green'}">${tp}%</span></td></tr>`;}).join('');
+  }else{
+    document.getElementById('tHead').innerHTML=`<tr><th>נציג</th>${ph}<th>ממוצע</th></tr>`;
+    document.getElementById('tBody').innerHTML=ags.map(ag=>{const cells=periods.map(p=>{const c=stats[ag.name].byP[p]?.calls||0,na=stats[ag.name].byP[p]?.noAnswer||0,pct=c?Math.round((c-na)/c*100):0,cl=pct>=70?'b-green':pct>=40?'b-amber':'b-red';return`<td>${c?`<span class="badge ${cl}">${pct}%</span>`:'—'}</td>`;}).join('');const tp=stats[ag.name].calls?Math.round(stats[ag.name].answered/stats[ag.name].calls*100):0;return`<tr><td><div class="ag-cell"><div class="ag-dot" style="background:${ag.color}"></div>${ag.name}</div></td>${cells}<td><span class="badge ${tp>=70?'b-green':tp>=40?'b-amber':'b-red'}">${tp}%</span></td></tr>`;}).join('');
+  }
+}
+
+function setTab(tab, btn) {
+  activeTab=tab;
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('on'));
+  btn.classList.add('on');
+  if(lastData) { const{selectedAgents:ags,periods,stats,mode}=lastData; drawTrend(ags,periods,stats,mode); drawTable(ags,periods,stats,mode); }
+}
+</script>
+</body>
+</html>
